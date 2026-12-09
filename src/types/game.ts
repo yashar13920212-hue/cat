@@ -26,7 +26,7 @@ export const DIFFICULTY_CONFIGS: Record<Difficulty, DifficultyConfig> = {
     dogIntervalMax: 20,
     dogBaseSpeed: 185,
     dogDuration: 7.5,
-    startingLives: 4,
+    startingLives: 3,
   },
   normal: {
     id: 'normal',
@@ -194,6 +194,7 @@ export interface HudSnapshot {
   wave: number;
   miceCaught: number;
   rewardMiceCaught: number;
+  coinsEarnedRun: number;
   dogsEscaped: number;
   maxCombo: number;
   dogWarningActive: boolean;

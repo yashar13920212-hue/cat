@@ -6,7 +6,8 @@ import { Difficulty, GameState, HudSnapshot } from '../types/game';
 import { soundEngine } from '../utils/sound';
 
 export interface GameCanvasHandle {
-  resetGame: (difficulty: Difficulty) => void;
+  resetGame: (difficulty: Difficulty, initialLives: number) => void;
+  setLives: (lives: number) => void;
   triggerDash: () => void;
 }
 
@@ -55,9 +56,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   useImperativeHandle(
     canvasRefHandle,
     () => ({
-      resetGame: (nextDiff: Difficulty) => {
-        simRef.current.reset(nextDiff);
+      resetGame: (nextDiff: Difficulty, initialLives: number) => {
+        simRef.current.reset(nextDiff, initialLives);
         keysRef.current.clear();
+        onHudUpdateRef.current(simRef.current.getHudSnapshot());
+      },
+      setLives: (nextLives: number) => {
+        simRef.current.lives = Math.max(0, Math.min(3, nextLives));
         onHudUpdateRef.current(simRef.current.getHudSnapshot());
       },
       triggerDash: () => {
@@ -134,10 +139,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       if (gameStateRef.current === 'PLAYING') {
         const dir = getInputDirection();
-        const { gameOver } = sim.step(dt, dir);
+        const { gameOver, immediateSync } = sim.step(dt, dir);
 
         hudAccumulator += dt;
-        if (hudAccumulator >= 0.08 || gameOver) {
+        if (hudAccumulator >= 0.08 || immediateSync || gameOver) {
           hudAccumulator = 0;
           const snapshot = sim.getHudSnapshot();
           onHudUpdateRef.current(snapshot);

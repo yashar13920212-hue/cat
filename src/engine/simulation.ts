@@ -117,6 +117,7 @@ export class GameSimulation {
   public wave = 1;
   public miceCaught = 0;
   public rewardMiceCaught = 0;
+  public coinsEarnedRun = 0;
   public dogsEscaped = 0;
 
   public dogSpawnTimer = 10;
@@ -126,11 +127,11 @@ export class GameSimulation {
 
   public pointerTarget = { x: ARENA_W / 2, y: ARENA_H / 2, active: false };
 
-  constructor(difficulty: Difficulty = 'normal') {
-    this.reset(difficulty);
+  constructor(difficulty: Difficulty = 'normal', initialLives = 3) {
+    this.reset(difficulty, initialLives);
   }
 
-  public reset(difficulty: Difficulty): void {
+  public reset(difficulty: Difficulty, initialLives = 3): void {
     this.difficulty = difficulty;
     const cfg = DIFFICULTY_CONFIGS[difficulty];
 
@@ -138,14 +139,15 @@ export class GameSimulation {
     this.score = 0;
     this.highScore = loadHighScore();
     this.isNewRecord = false;
-    this.lives = cfg.startingLives;
-    this.maxLives = cfg.startingLives;
+    this.lives = Math.max(0, Math.min(3, initialLives));
+    this.maxLives = 3;
     this.combo = 0;
     this.comboTimer = 0;
     this.maxCombo = 0;
     this.wave = 1;
     this.miceCaught = 0;
     this.rewardMiceCaught = 0;
+    this.coinsEarnedRun = 0;
     this.dogsEscaped = 0;
 
     this.cat = {
@@ -330,14 +332,12 @@ export class GameSimulation {
   }
 
   private spawnPickup(): void {
-    const needHeal = this.lives < this.maxLives;
-    const kind = needHeal && Math.random() < 0.72 ? 'milk' : 'catnip';
     const pos = this.findSafeSpawnPoint(18, 120);
     this.pickups.push({
       id: this.nextEntityId++,
       x: pos.x,
       y: pos.y,
-      kind,
+      kind: 'catnip',
       radius: 17,
       lifeTimer: 12,
       bobPhase: Math.random() * Math.PI * 2,
@@ -402,7 +402,13 @@ export class GameSimulation {
     });
   }
 
-  public step(dt: number, inputDir: { x: number; y: number }): { gameOver: boolean } {
+  public step(
+    dt: number,
+    inputDir: { x: number; y: number }
+  ): { gameOver: boolean; immediateSync: boolean } {
+    const prevCoins = this.coinsEarnedRun;
+    const prevLives = this.lives;
+    const prevDogs = this.dogsEscaped;
     this.time += dt;
     this.screenShake = Math.max(0, this.screenShake - dt * 28);
 
@@ -515,7 +521,12 @@ export class GameSimulation {
     const hurtResult = this.updateDogs(dt);
     this.updateEffects(dt);
 
-    return { gameOver: hurtResult.gameOver };
+    const immediateSync =
+      this.coinsEarnedRun !== prevCoins ||
+      this.lives !== prevLives ||
+      this.dogsEscaped !== prevDogs;
+
+    return { gameOver: hurtResult.gameOver, immediateSync };
   }
 
   private updateMice(dt: number, targetCount: number): void {
@@ -550,6 +561,16 @@ export class GameSimulation {
               : m.kind === 'agile'
                 ? 20
                 : 10;
+        const coinReward =
+          m.kind === 'golden_reward'
+            ? 4
+            : m.kind === 'speed_reward'
+              ? 3
+              : m.kind === 'agile'
+                ? 2
+                : 1;
+        this.coinsEarnedRun += coinReward;
+
         const comboMult = Math.min(this.combo, 5);
         const bonusMult = this.cat.doubleScoreTimer > 0 ? 2 : 1;
         const earned = basePts * comboMult * bonusMult;
@@ -565,7 +586,7 @@ export class GameSimulation {
           this.addFloatingText(
             m.x,
             m.y - 16,
-            `+${toPersianDigits(earned)} · سرعت بیشتر!`,
+            `+${toPersianDigits(coinReward)} سکه · سرعت بیشتر!`,
             '#6EE7B7',
             1.15
           );
@@ -577,18 +598,20 @@ export class GameSimulation {
           this.addFloatingText(
             m.x,
             m.y - 16,
-            `+${toPersianDigits(earned)} · امتیاز ۲ برابر!`,
+            `+${toPersianDigits(coinReward)} سکه · امتیاز ×۲!`,
             '#FDE047',
             1.2
           );
         } else {
           soundEngine.playCatchMouse(this.combo);
           this.spawnDustBurst(m.x, m.y, '#F8FAFC', 9);
-          const label =
-            comboMult * bonusMult > 1
-              ? `+${toPersianDigits(earned)} (×${toPersianDigits(comboMult * bonusMult)})`
-              : `+${toPersianDigits(earned)}`;
-          this.addFloatingText(m.x, m.y - 14, label, '#FEF3C7', 1);
+          this.addFloatingText(
+            m.x,
+            m.y - 14,
+            `+${toPersianDigits(coinReward)} سکه`,
+            '#FEF3C7',
+            1
+          );
         }
 
         const newWave = Math.floor(this.score / 140) + 1;
@@ -791,21 +814,8 @@ export class GameSimulation {
       if (dog.activeTimer >= dog.maxActiveTime) {
         dog.state = 'LEAVING';
         this.dogsEscaped += 1;
-        const escapeBonus = 25;
-        this.score += escapeBonus;
-        if (this.score > this.highScore) {
-          this.highScore = this.score;
-          this.isNewRecord = true;
-          saveHighScore(this.highScore);
-        }
         soundEngine.playDogLeave();
-        this.addFloatingText(
-          dog.x,
-          dog.y - 24,
-          `فرار موفق! +${toPersianDigits(escapeBonus)}`,
-          '#86EFAC',
-          1.15
-        );
+        this.addFloatingText(dog.x, dog.y - 24, 'فرار موفق! (۰ سکه)', '#86EFAC', 1.08);
         activeDogs.push(dog);
         continue;
       }
@@ -986,6 +996,7 @@ export class GameSimulation {
       wave: this.wave,
       miceCaught: this.miceCaught,
       rewardMiceCaught: this.rewardMiceCaught,
+      coinsEarnedRun: this.coinsEarnedRun,
       dogsEscaped: this.dogsEscaped,
       maxCombo: this.maxCombo,
       dogWarningActive: this.dogs.some((d) => d.state === 'WARNING'),

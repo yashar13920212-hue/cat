@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Award,
   Cat,
+  Coins,
   Heart,
   Pause,
   Play,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import { GameCanvas, GameCanvasHandle } from './components/GameCanvas';
 import { MedalsModal, getMedalIcon } from './components/MedalsModal';
+import { WalletModal } from './components/WalletModal';
 import { loadHighScore } from './engine/simulation';
 import { AchievementDefinition, AchievementProgressState } from './types/achievements';
 import {
@@ -32,6 +34,17 @@ import {
 } from './utils/achievements';
 import { formatPersianScore, toPersianDigits } from './utils/persian';
 import { soundEngine } from './utils/sound';
+import {
+  DAILY_MAX_LIVES,
+  GAME_ENTRY_COST,
+  WalletState,
+  buyOneLife,
+  ensureDailyReset,
+  loadWalletState,
+  redeemCoinCode,
+  saveWalletState,
+  spendCoinsForStart,
+} from './utils/wallet';
 
 const EMBLEM_IMAGE_PATH = '/src/assets/images/cat_mouse_emblem_1796799437128.jpg';
 
@@ -46,6 +59,7 @@ const INITIAL_HUD: HudSnapshot = {
   wave: 1,
   miceCaught: 0,
   rewardMiceCaught: 0,
+  coinsEarnedRun: 0,
   dogsEscaped: 0,
   maxCombo: 0,
   dogWarningActive: false,
@@ -63,6 +77,10 @@ export default function App() {
   const [muted, setMuted] = useState<boolean>(() => soundEngine.isMuted());
   const [emblemError, setEmblemError] = useState(false);
 
+  const [wallet, setWallet] = useState<WalletState>(() => loadWalletState());
+  const [walletOpen, setWalletOpen] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+
   const [achievementsState, setAchievementsState] = useState<AchievementProgressState>(() =>
     loadAchievementsState()
   );
@@ -71,11 +89,19 @@ export default function App() {
   const [runUnlockedMedals, setRunUnlockedMedals] = useState<AchievementDefinition[]>([]);
 
   const canvasHandleRef = useRef<GameCanvasHandle | null>(null);
+  const walletRef = useRef<WalletState>(wallet);
+  walletRef.current = wallet;
+
   const achievementsStateRef = useRef<AchievementProgressState>(achievementsState);
   achievementsStateRef.current = achievementsState;
 
-  const runDeltasRef = useRef({ miceCaught: 0, rewardMiceCaught: 0, dogsEscaped: 0 });
-  const pausedByMedalsRef = useRef(false);
+  const runDeltasRef = useRef({
+    miceCaught: 0,
+    rewardMiceCaught: 0,
+    coinsEarnedRun: 0,
+    dogsEscaped: 0,
+  });
+  const pausedByModalRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -96,18 +122,34 @@ export default function App() {
     }, 3600);
   }, []);
 
-  const syncAchievementsWithHud = useCallback(
+  const syncRunWithBrowserStores = useCallback(
     (snapshot: HudSnapshot, diff: Difficulty) => {
       const prev = runDeltasRef.current;
       const dMice = Math.max(0, snapshot.miceCaught - prev.miceCaught);
       const dReward = Math.max(0, snapshot.rewardMiceCaught - prev.rewardMiceCaught);
+      const dCoins = Math.max(0, snapshot.coinsEarnedRun - prev.coinsEarnedRun);
       const dDogs = Math.max(0, snapshot.dogsEscaped - prev.dogsEscaped);
 
       runDeltasRef.current = {
         miceCaught: snapshot.miceCaught,
         rewardMiceCaught: snapshot.rewardMiceCaught,
+        coinsEarnedRun: snapshot.coinsEarnedRun,
         dogsEscaped: snapshot.dogsEscaped,
       };
+
+      // Sync persistent wallet coins & daily lives
+      const currentWallet = ensureDailyReset(walletRef.current);
+      if (dCoins > 0 || snapshot.lives !== currentWallet.lives) {
+        const nextWallet: WalletState = {
+          ...currentWallet,
+          coins: currentWallet.coins + dCoins,
+          lives: Math.max(0, Math.min(DAILY_MAX_LIVES, snapshot.lives)),
+          totalCoinsEarned: currentWallet.totalCoinsEarned + dCoins,
+        };
+        saveWalletState(nextWallet);
+        walletRef.current = nextWallet;
+        setWallet(nextWallet);
+      }
 
       const currentStore = achievementsStateRef.current;
       const updatedLifetimeState: AchievementProgressState = {
@@ -162,16 +204,31 @@ export default function App() {
   const handleHudUpdate = useCallback(
     (snapshot: HudSnapshot) => {
       setHud(snapshot);
-      syncAchievementsWithHud(snapshot, difficulty);
+      syncRunWithBrowserStores(snapshot, difficulty);
     },
-    [difficulty, syncAchievementsWithHud]
+    [difficulty, syncRunWithBrowserStores]
   );
 
   const startGame = useCallback(
     (chosenDifficulty: Difficulty = difficulty) => {
       soundEngine.unlock();
+      const spendResult = spendCoinsForStart(walletRef.current);
+      walletRef.current = spendResult.nextState;
+      setWallet(spendResult.nextState);
+
+      if (!spendResult.ok) {
+        setStartError(spendResult.error ?? 'امکان شروع بازی وجود ندارد.');
+        return;
+      }
+
+      setStartError(null);
       setDifficulty(chosenDifficulty);
-      runDeltasRef.current = { miceCaught: 0, rewardMiceCaught: 0, dogsEscaped: 0 };
+      runDeltasRef.current = {
+        miceCaught: 0,
+        rewardMiceCaught: 0,
+        coinsEarnedRun: 0,
+        dogsEscaped: 0,
+      };
       setRunUnlockedMedals([]);
       setToastMedal(null);
 
@@ -187,7 +244,7 @@ export default function App() {
       achievementsStateRef.current = incremented;
       setAchievementsState(incremented);
 
-      canvasHandleRef.current?.resetGame(chosenDifficulty);
+      canvasHandleRef.current?.resetGame(chosenDifficulty, spendResult.nextState.lives);
       setGameState('PLAYING');
     },
     [difficulty]
@@ -204,10 +261,10 @@ export default function App() {
   const handleGameOver = useCallback(
     (finalHud: HudSnapshot) => {
       setHud(finalHud);
-      syncAchievementsWithHud(finalHud, difficulty);
+      syncRunWithBrowserStores(finalHud, difficulty);
       setGameState('GAME_OVER');
     },
-    [difficulty, syncAchievementsWithHud]
+    [difficulty, syncRunWithBrowserStores]
   );
 
   const handleToggleMute = () => {
@@ -218,20 +275,68 @@ export default function App() {
 
   const handleOpenMedals = () => {
     if (gameState === 'PLAYING') {
-      pausedByMedalsRef.current = true;
+      pausedByModalRef.current = true;
       setGameState('PAUSED');
     } else {
-      pausedByMedalsRef.current = false;
+      pausedByModalRef.current = false;
     }
     setMedalsOpen(true);
   };
 
   const handleCloseMedals = () => {
     setMedalsOpen(false);
-    if (pausedByMedalsRef.current) {
-      pausedByMedalsRef.current = false;
+    if (pausedByModalRef.current) {
+      pausedByModalRef.current = false;
       setGameState('PLAYING');
     }
+  };
+
+  const handleOpenWallet = () => {
+    const refreshed = ensureDailyReset(walletRef.current);
+    walletRef.current = refreshed;
+    setWallet(refreshed);
+    if (gameState === 'PLAYING') {
+      pausedByModalRef.current = true;
+      setGameState('PAUSED');
+    } else {
+      pausedByModalRef.current = false;
+    }
+    setWalletOpen(true);
+  };
+
+  const handleCloseWallet = () => {
+    setWalletOpen(false);
+    if (pausedByModalRef.current) {
+      pausedByModalRef.current = false;
+      setGameState('PLAYING');
+    }
+  };
+
+  const handleBuyLife = () => {
+    soundEngine.unlock();
+    const res = buyOneLife(walletRef.current);
+    walletRef.current = res.nextState;
+    setWallet(res.nextState);
+    if (res.ok) {
+      soundEngine.playPickup();
+      setStartError(null);
+      if (gameState === 'PAUSED' || gameState === 'PLAYING') {
+        canvasHandleRef.current?.setLives(res.nextState.lives);
+      }
+    }
+    return { ok: res.ok, message: res.message };
+  };
+
+  const handleRedeemCode = (amount: string, code: string) => {
+    soundEngine.unlock();
+    const res = redeemCoinCode(walletRef.current, amount, code);
+    walletRef.current = res.nextState;
+    setWallet(res.nextState);
+    if (res.ok) {
+      soundEngine.playGoldenCatch();
+      setStartError(null);
+    }
+    return { ok: res.ok, message: res.message };
   };
 
   const handleResetAchievements = () => {
@@ -244,6 +349,9 @@ export default function App() {
   const unlockedCount = ACHIEVEMENTS.filter((a) =>
     Boolean(achievementsState.unlocked[a.id])
   ).length;
+
+  const displayedLives = gameState === 'PLAYING' ? hud.lives : wallet.lives;
+  const canAffordStart = wallet.coins >= GAME_ENTRY_COST && wallet.lives > 0;
 
   return (
     <div className="min-h-screen bg-[#18211A] text-[#F7F4EC] flex flex-col items-center justify-between px-3 py-3 sm:px-6 sm:py-4 select-none">
@@ -261,17 +369,27 @@ export default function App() {
           <div className="h-5 w-px bg-[#394B3C] hidden sm:block" aria-hidden="true" />
 
           {/* Clean unboxed numeric stats */}
-          <div className="flex items-center gap-4 text-sm tabular-nums">
+          <div className="flex items-center gap-3.5 text-sm tabular-nums">
             <div className="flex items-baseline gap-1.5 whitespace-nowrap">
-              <span className="text-[#A8B7A9] text-xs">امتیاز</span>
-              <span className="font-bold text-lg text-amber-300">
-                {formatPersianScore(hud.score)}
+              <Coins className="w-3.5 h-3.5 text-amber-400 self-center" aria-hidden="true" />
+              <span className="text-[#A8B7A9] text-xs">سکه</span>
+              <span className="font-bold text-base text-amber-300">
+                {formatPersianScore(wallet.coins)}
               </span>
             </div>
 
             <span className="text-[#4B5F4E]" aria-hidden="true">·</span>
 
             <div className="flex items-baseline gap-1.5 whitespace-nowrap">
+              <span className="text-[#A8B7A9] text-xs">امتیاز</span>
+              <span className="font-bold text-base text-[#F7F4EC]">
+                {formatPersianScore(hud.score)}
+              </span>
+            </div>
+
+            <span className="text-[#4B5F4E] hidden sm:inline" aria-hidden="true">·</span>
+
+            <div className="hidden sm:flex items-baseline gap-1.5 whitespace-nowrap">
               <Trophy className="w-3.5 h-3.5 text-amber-400 self-center" aria-hidden="true" />
               <span className="text-[#A8B7A9] text-xs">رکورد</span>
               <span className="font-semibold text-sm text-[#E2E8E0]">
@@ -279,9 +397,9 @@ export default function App() {
               </span>
             </div>
 
-            <span className="text-[#4B5F4E] hidden md:inline" aria-hidden="true">·</span>
+            <span className="text-[#4B5F4E] hidden lg:inline" aria-hidden="true">·</span>
 
-            <div className="hidden md:flex items-baseline gap-1.5 whitespace-nowrap">
+            <div className="hidden lg:flex items-baseline gap-1.5 whitespace-nowrap">
               <span className="text-[#A8B7A9] text-xs">مرحله</span>
               <span className="font-semibold text-sm text-[#E2E8E0]">
                 {toPersianDigits(hud.wave)}
@@ -331,17 +449,17 @@ export default function App() {
             </div>
           )}
 
-          {/* Lives with heart icons + explicit numeric count */}
+          {/* Daily Lives with heart icons + explicit numeric count */}
           <div
             className="flex items-center gap-1.5 whitespace-nowrap"
-            aria-label={`جان باقی‌مانده: ${toPersianDigits(hud.lives)} از ${toPersianDigits(hud.maxLives)}`}
+            aria-label={`جان باقی‌مانده امروز: ${toPersianDigits(displayedLives)} از ${toPersianDigits(DAILY_MAX_LIVES)}`}
           >
             <div className="flex items-center gap-0.5">
-              {Array.from({ length: hud.maxLives }).map((_, i) => (
+              {Array.from({ length: DAILY_MAX_LIVES }).map((_, i) => (
                 <Heart
                   key={i}
                   className={`w-4 h-4 transition-transform duration-150 ${
-                    i < hud.lives
+                    i < displayedLives
                       ? 'text-rose-500 fill-rose-500 scale-100'
                       : 'text-[#445547] scale-90'
                   }`}
@@ -350,7 +468,7 @@ export default function App() {
               ))}
             </div>
             <span className="text-xs font-semibold text-[#CBD5CB] tabular-nums">
-              {toPersianDigits(hud.lives)}/{toPersianDigits(hud.maxLives)}
+              {toPersianDigits(displayedLives)}/{toPersianDigits(DAILY_MAX_LIVES)}
             </span>
           </div>
 
@@ -375,6 +493,17 @@ export default function App() {
               </span>
             </button>
           )}
+
+          {/* Wallet & Shop Button */}
+          <button
+            type="button"
+            onClick={handleOpenWallet}
+            aria-label="کیف سکه و خرید جان"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2B3A2E] hover:bg-[#374A3B] text-[#F7F4EC] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 min-h-[38px] cursor-pointer"
+          >
+            <Coins className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+            <span>کیف سکه</span>
+          </button>
 
           {/* Medals & Achievements Button */}
           <button
@@ -493,16 +622,20 @@ export default function App() {
                 {/* Rules Breakdown */}
                 <div className="space-y-2 text-xs sm:text-sm text-[#DCE5DC] border-y border-[#344537] py-3.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#9DB09F]">حرکت و پرش</span>
-                    <span className="font-medium">WASD / جهت‌دار + Space (یا لمس و دابل‌کلیک)</span>
+                    <span className="text-[#9DB09F]">ورود به بازی و سکه موش‌ها</span>
+                    <span className="font-medium text-amber-300 tabular-nums">
+                      شروع ۲۵ سکه · هر موش ۱ تا ۴ سکه
+                    </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#9DB09F]">موش‌های جایزه‌دار</span>
-                    <span className="font-medium text-emerald-300">موش سبز: سرعت بیشتر · موش طلایی: امتیاز ×۲</span>
+                    <span className="font-medium text-emerald-300">سبز: ۳ سکه + سرعت · طلایی: ۴ سکه + امتیاز ×۲</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#9DB09F]">جان و هاپوی هار</span>
-                    <span className="font-medium text-rose-300">برخورد با هاپو: کسر ۱ جان (پناه در بوته‌ها)</span>
+                    <span className="text-[#9DB09F]">جان روزانه و هاپوی هار</span>
+                    <span className="font-medium text-rose-300 tabular-nums">
+                      روزی ۳ جان · فرار ۰ سکه · خرید جان ۲۵ سکه
+                    </span>
                   </div>
                 </div>
 
@@ -533,15 +666,49 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Primary CTA */}
-                <button
-                  type="button"
-                  onClick={() => startGame(difficulty)}
-                  className="w-full py-3 px-6 rounded-xl bg-[#EA580C] hover:bg-[#DC4E07] active:scale-[0.99] text-white font-bold text-base transition-all shadow-lg flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer min-h-[46px]"
-                >
-                  <Play className="w-5 h-5 fill-current" aria-hidden="true" />
-                  <span>شروع بازی</span>
-                </button>
+                {/* Start Error / Gate Notice */}
+                {(startError || !canAffordStart) && (
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-rose-950/80 border border-rose-500/60 text-xs text-rose-200">
+                    <span>
+                      {startError ??
+                        (wallet.lives <= 0
+                          ? 'جان امروز شما تمام شده است. برای بازی یک جان بخرید.'
+                          : 'برای شروع بازی به ۲۵ سکه نیاز دارید.')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleOpenWallet}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      کیف سکه
+                    </button>
+                  </div>
+                )}
+
+                {/* Primary CTA Row */}
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => startGame(difficulty)}
+                    className={`flex-1 py-3 px-6 rounded-xl font-bold text-base transition-all shadow-lg flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer min-h-[46px] tabular-nums ${
+                      canAffordStart
+                        ? 'bg-[#EA580C] hover:bg-[#DC4E07] active:scale-[0.99] text-white'
+                        : 'bg-[#344336] hover:bg-[#3E5040] text-[#D8E2D8]'
+                    }`}
+                  >
+                    <Play className="w-5 h-5 fill-current" aria-hidden="true" />
+                    <span>شروع بازی ({toPersianDigits(GAME_ENTRY_COST)} سکه)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleOpenWallet}
+                    className="py-3 px-4 rounded-xl bg-[#2B3A2E] hover:bg-[#374A3B] text-amber-300 font-semibold text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer min-h-[46px]"
+                  >
+                    <Coins className="w-4 h-4" aria-hidden="true" />
+                    <span>کد سکه / خرید جان</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -571,10 +738,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => startGame(difficulty)}
-                  className="w-full py-2.5 px-5 rounded-xl bg-[#2E3C30] hover:bg-[#3A4C3D] text-[#F7F4EC] font-semibold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
+                  className="w-full py-2.5 px-5 rounded-xl bg-[#2E3C30] hover:bg-[#3A4C3D] text-[#F7F4EC] font-semibold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer min-h-[44px] tabular-nums"
                 >
                   <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                  <span>شروع دوباره</span>
+                  <span>شروع دوباره ({toPersianDigits(GAME_ENTRY_COST)} سکه)</span>
                 </button>
 
                 <button
@@ -611,11 +778,17 @@ export default function App() {
               </div>
 
               {/* Clean tabular match breakdown */}
-              <div className="grid grid-cols-3 gap-3 border-y border-[#344537] py-4 tabular-nums">
+              <div className="grid grid-cols-4 gap-2 border-y border-[#344537] py-4 tabular-nums">
                 <div>
-                  <div className="text-xs text-[#9DB09F]">موش شکارشده</div>
+                  <div className="text-xs text-[#9DB09F]">موش‌ها</div>
                   <div className="mt-1 text-lg font-bold text-[#F7F4EC]">
                     {toPersianDigits(hud.miceCaught)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-[#9DB09F]">سکه کسب‌شده</div>
+                  <div className="mt-1 text-lg font-bold text-amber-300">
+                    +{toPersianDigits(hud.coinsEarnedRun)}
                   </div>
                 </div>
                 <div>
@@ -626,7 +799,7 @@ export default function App() {
                 </div>
                 <div>
                   <div className="text-xs text-[#9DB09F]">بهترین کمبو</div>
-                  <div className="mt-1 text-lg font-bold text-amber-300">
+                  <div className="mt-1 text-lg font-bold text-[#F7F4EC]">
                     ×{toPersianDigits(Math.max(1, Math.min(hud.maxCombo, 5)))}
                   </div>
                 </div>
@@ -654,22 +827,35 @@ export default function App() {
                 </div>
               )}
 
+              {(startError || !canAffordStart) && (
+                <div className="text-xs text-rose-200 bg-rose-950/75 border border-rose-500/50 rounded-xl px-3.5 py-2.5">
+                  {startError ??
+                    (wallet.lives <= 0
+                      ? 'جان امروز شما تمام شده است. برای بازی دوباره، از کیف سکه جان بخرید.'
+                      : 'موجودی سکه شما کمتر از ۲۵ است. با کیف سکه می‌توانید سکه دریافت کنید.')}
+                </div>
+              )}
+
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <button
                   type="button"
                   onClick={() => startGame(difficulty)}
-                  className="flex-1 py-3 px-5 rounded-xl bg-[#EA580C] hover:bg-[#DC4E07] text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer min-h-[44px]"
+                  className={`flex-1 py-3 px-4 rounded-xl font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer min-h-[44px] tabular-nums ${
+                    canAffordStart
+                      ? 'bg-[#EA580C] hover:bg-[#DC4E07] text-white'
+                      : 'bg-[#344336] hover:bg-[#3E5040] text-[#D8E2D8]'
+                  }`}
                 >
                   <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                  <span>بازی دوباره</span>
+                  <span>بازی دوباره ({toPersianDigits(GAME_ENTRY_COST)} سکه)</span>
                 </button>
                 <button
                   type="button"
-                  onClick={handleOpenMedals}
+                  onClick={handleOpenWallet}
                   className="py-3 px-4 rounded-xl bg-[#2E3C30] hover:bg-[#3A4C3D] text-amber-300 font-semibold text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer min-h-[44px]"
                 >
-                  <Award className="w-4 h-4" aria-hidden="true" />
-                  <span>مدال‌ها</span>
+                  <Coins className="w-4 h-4" aria-hidden="true" />
+                  <span>کیف سکه</span>
                 </button>
                 <button
                   type="button"
@@ -704,18 +890,26 @@ export default function App() {
         onResetAchievements={handleResetAchievements}
       />
 
+      <WalletModal
+        open={walletOpen}
+        wallet={wallet}
+        onClose={handleCloseWallet}
+        onBuyLife={handleBuyLife}
+        onRedeemCode={handleRedeemCode}
+      />
+
       {/* Quiet Controls Hint Footer */}
       <footer className="w-full max-w-[1040px] flex flex-wrap items-center justify-between gap-2 text-xs text-[#8CA08E] px-1">
         <div className="flex items-center gap-2 flex-wrap">
-          <span>موش معمولی: ۱۰</span>
+          <span>موش عادی: ۱ سکه</span>
           <span aria-hidden="true">·</span>
-          <span>موش تندرو: ۲۰</span>
+          <span>موش تندرو: ۲ سکه</span>
           <span aria-hidden="true">·</span>
-          <span className="text-emerald-300/95">موش سرعتی جایزه‌دار: ۲۵ + سرعت بیشتر</span>
+          <span className="text-emerald-300/95">موش سرعتی جایزه‌دار: ۳ سکه</span>
           <span aria-hidden="true">·</span>
-          <span className="text-amber-300/95">موش طلایی: ۴۰ + امتیاز ×۲</span>
+          <span className="text-amber-300/95">موش طلایی: ۴ سکه</span>
           <span aria-hidden="true">·</span>
-          <span>فرار از هاپو: ۲۵</span>
+          <span>فرار از هاپو: ۰ سکه</span>
         </div>
         <div className="hidden sm:flex items-center gap-2">
           <span>حرکت: WASD یا جهت‌دار</span>
