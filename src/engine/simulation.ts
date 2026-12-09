@@ -116,6 +116,7 @@ export class GameSimulation {
   public maxCombo = 0;
   public wave = 1;
   public miceCaught = 0;
+  public rewardMiceCaught = 0;
   public dogsEscaped = 0;
 
   public dogSpawnTimer = 10;
@@ -144,6 +145,7 @@ export class GameSimulation {
     this.maxCombo = 0;
     this.wave = 1;
     this.miceCaught = 0;
+    this.rewardMiceCaught = 0;
     this.dogsEscaped = 0;
 
     this.cat = {
@@ -555,6 +557,7 @@ export class GameSimulation {
 
         // Grant temporary abilities from reward mice
         if (m.kind === 'speed_reward') {
+          this.rewardMiceCaught += 1;
           this.cat.speedBoostTimer = 6.0;
           this.cat.dashCooldown = Math.min(this.cat.dashCooldown, 0.4);
           soundEngine.playPickup();
@@ -567,6 +570,7 @@ export class GameSimulation {
             1.15
           );
         } else if (m.kind === 'golden_reward') {
+          this.rewardMiceCaught += 1;
           this.cat.doubleScoreTimer = 7.0;
           soundEngine.playGoldenCatch();
           this.spawnDustBurst(m.x, m.y, '#FACC15', 16);
@@ -981,6 +985,7 @@ export class GameSimulation {
       dashReadyRatio,
       wave: this.wave,
       miceCaught: this.miceCaught,
+      rewardMiceCaught: this.rewardMiceCaught,
       dogsEscaped: this.dogsEscaped,
       maxCombo: this.maxCombo,
       dogWarningActive: this.dogs.some((d) => d.state === 'WARNING'),

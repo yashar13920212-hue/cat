@@ -1,6 +1,7 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   Cat,
   Heart,
   Pause,
@@ -13,13 +14,22 @@ import {
   Zap,
 } from 'lucide-react';
 import { GameCanvas, GameCanvasHandle } from './components/GameCanvas';
+import { MedalsModal, getMedalIcon } from './components/MedalsModal';
 import { loadHighScore } from './engine/simulation';
+import { AchievementDefinition, AchievementProgressState } from './types/achievements';
 import {
   DIFFICULTY_CONFIGS,
   Difficulty,
   GameState,
   HudSnapshot,
 } from './types/game';
+import {
+  ACHIEVEMENTS,
+  evaluateAchievements,
+  loadAchievementsState,
+  resetAchievementsState,
+  saveAchievementsState,
+} from './utils/achievements';
 import { formatPersianScore, toPersianDigits } from './utils/persian';
 import { soundEngine } from './utils/sound';
 
@@ -35,6 +45,7 @@ const INITIAL_HUD: HudSnapshot = {
   dashReadyRatio: 1,
   wave: 1,
   miceCaught: 0,
+  rewardMiceCaught: 0,
   dogsEscaped: 0,
   maxCombo: 0,
   dogWarningActive: false,
@@ -52,12 +63,130 @@ export default function App() {
   const [muted, setMuted] = useState<boolean>(() => soundEngine.isMuted());
   const [emblemError, setEmblemError] = useState(false);
 
+  const [achievementsState, setAchievementsState] = useState<AchievementProgressState>(() =>
+    loadAchievementsState()
+  );
+  const [medalsOpen, setMedalsOpen] = useState(false);
+  const [toastMedal, setToastMedal] = useState<AchievementDefinition | null>(null);
+  const [runUnlockedMedals, setRunUnlockedMedals] = useState<AchievementDefinition[]>([]);
+
   const canvasHandleRef = useRef<GameCanvasHandle | null>(null);
+  const achievementsStateRef = useRef<AchievementProgressState>(achievementsState);
+  achievementsStateRef.current = achievementsState;
+
+  const runDeltasRef = useRef({ miceCaught: 0, rewardMiceCaught: 0, dogsEscaped: 0 });
+  const pausedByMedalsRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showMedalToast = useCallback((medal: AchievementDefinition) => {
+    setToastMedal(medal);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMedal(null);
+    }, 3600);
+  }, []);
+
+  const syncAchievementsWithHud = useCallback(
+    (snapshot: HudSnapshot, diff: Difficulty) => {
+      const prev = runDeltasRef.current;
+      const dMice = Math.max(0, snapshot.miceCaught - prev.miceCaught);
+      const dReward = Math.max(0, snapshot.rewardMiceCaught - prev.rewardMiceCaught);
+      const dDogs = Math.max(0, snapshot.dogsEscaped - prev.dogsEscaped);
+
+      runDeltasRef.current = {
+        miceCaught: snapshot.miceCaught,
+        rewardMiceCaught: snapshot.rewardMiceCaught,
+        dogsEscaped: snapshot.dogsEscaped,
+      };
+
+      const currentStore = achievementsStateRef.current;
+      const updatedLifetimeState: AchievementProgressState = {
+        unlocked: currentStore.unlocked,
+        lifetime: {
+          ...currentStore.lifetime,
+          totalMiceCaught: currentStore.lifetime.totalMiceCaught + dMice,
+          totalRewardMice: currentStore.lifetime.totalRewardMice + dReward,
+          totalDogsEscaped: currentStore.lifetime.totalDogsEscaped + dDogs,
+          bestScore: Math.max(currentStore.lifetime.bestScore, snapshot.score),
+        },
+      };
+
+      if (dMice > 0 || dReward > 0 || dDogs > 0) {
+        saveAchievementsState(updatedLifetimeState);
+      }
+
+      const { nextState, newlyUnlocked } = evaluateAchievements(updatedLifetimeState, {
+        score: snapshot.score,
+        miceCaught: snapshot.miceCaught,
+        dogsEscaped: snapshot.dogsEscaped,
+        maxCombo: snapshot.maxCombo,
+        wave: snapshot.wave,
+        difficulty: diff,
+        rewardMiceRun: snapshot.rewardMiceCaught,
+      });
+
+      if (
+        dMice > 0 ||
+        dReward > 0 ||
+        dDogs > 0 ||
+        newlyUnlocked.length > 0 ||
+        nextState.lifetime.bestScore !== currentStore.lifetime.bestScore
+      ) {
+        achievementsStateRef.current = nextState;
+        setAchievementsState(nextState);
+      }
+
+      if (newlyUnlocked.length > 0) {
+        soundEngine.playMedalUnlock();
+        showMedalToast(newlyUnlocked[0]);
+        setRunUnlockedMedals((existing) => {
+          const seen = new Set(existing.map((m) => m.id));
+          const additions = newlyUnlocked.filter((m) => !seen.has(m.id));
+          return [...existing, ...additions];
+        });
+      }
+    },
+    [showMedalToast]
+  );
+
+  const handleHudUpdate = useCallback(
+    (snapshot: HudSnapshot) => {
+      setHud(snapshot);
+      syncAchievementsWithHud(snapshot, difficulty);
+    },
+    [difficulty, syncAchievementsWithHud]
+  );
 
   const startGame = useCallback(
     (chosenDifficulty: Difficulty = difficulty) => {
       soundEngine.unlock();
       setDifficulty(chosenDifficulty);
+      runDeltasRef.current = { miceCaught: 0, rewardMiceCaught: 0, dogsEscaped: 0 };
+      setRunUnlockedMedals([]);
+      setToastMedal(null);
+
+      const currentStore = achievementsStateRef.current;
+      const incremented: AchievementProgressState = {
+        ...currentStore,
+        lifetime: {
+          ...currentStore.lifetime,
+          totalGamesPlayed: currentStore.lifetime.totalGamesPlayed + 1,
+        },
+      };
+      saveAchievementsState(incremented);
+      achievementsStateRef.current = incremented;
+      setAchievementsState(incremented);
+
       canvasHandleRef.current?.resetGame(chosenDifficulty);
       setGameState('PLAYING');
     },
@@ -72,16 +201,49 @@ export default function App() {
     });
   }, []);
 
-  const handleGameOver = useCallback((finalHud: HudSnapshot) => {
-    setHud(finalHud);
-    setGameState('GAME_OVER');
-  }, []);
+  const handleGameOver = useCallback(
+    (finalHud: HudSnapshot) => {
+      setHud(finalHud);
+      syncAchievementsWithHud(finalHud, difficulty);
+      setGameState('GAME_OVER');
+    },
+    [difficulty, syncAchievementsWithHud]
+  );
 
   const handleToggleMute = () => {
     const next = !muted;
     soundEngine.setMuted(next);
     setMuted(next);
   };
+
+  const handleOpenMedals = () => {
+    if (gameState === 'PLAYING') {
+      pausedByMedalsRef.current = true;
+      setGameState('PAUSED');
+    } else {
+      pausedByMedalsRef.current = false;
+    }
+    setMedalsOpen(true);
+  };
+
+  const handleCloseMedals = () => {
+    setMedalsOpen(false);
+    if (pausedByMedalsRef.current) {
+      pausedByMedalsRef.current = false;
+      setGameState('PLAYING');
+    }
+  };
+
+  const handleResetAchievements = () => {
+    const fresh = resetAchievementsState();
+    achievementsStateRef.current = fresh;
+    setAchievementsState(fresh);
+    setRunUnlockedMedals([]);
+  };
+
+  const unlockedCount = ACHIEVEMENTS.filter((a) =>
+    Boolean(achievementsState.unlocked[a.id])
+  ).length;
 
   return (
     <div className="min-h-screen bg-[#18211A] text-[#F7F4EC] flex flex-col items-center justify-between px-3 py-3 sm:px-6 sm:py-4 select-none">
@@ -214,6 +376,20 @@ export default function App() {
             </button>
           )}
 
+          {/* Medals & Achievements Button */}
+          <button
+            type="button"
+            onClick={handleOpenMedals}
+            aria-label="مدال‌های افتخار"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2B3A2E] hover:bg-[#374A3B] text-[#F7F4EC] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 min-h-[38px] tabular-nums cursor-pointer"
+          >
+            <Award className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+            <span>مدال‌ها</span>
+            <span className="text-[#A8B7A9]">
+              {toPersianDigits(unlockedCount)}/{toPersianDigits(ACHIEVEMENTS.length)}
+            </span>
+          </button>
+
           {/* Audio Mute */}
           <button
             type="button"
@@ -253,11 +429,32 @@ export default function App() {
         <GameCanvas
           gameState={gameState}
           difficulty={difficulty}
-          onHudUpdate={setHud}
+          onHudUpdate={handleHudUpdate}
           onGameOver={handleGameOver}
           onTogglePause={handleTogglePause}
           canvasRefHandle={canvasHandleRef}
         />
+
+        {/* Non-blocking Achievement Unlock Toast */}
+        {toastMedal && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#1C261E]/95 border border-amber-400/70 shadow-2xl"
+          >
+            <div className="w-9 h-9 rounded-lg bg-amber-500/20 border border-amber-400/50 text-amber-300 flex items-center justify-center shrink-0">
+              {getMedalIcon(toastMedal.id, 'w-5 h-5')}
+            </div>
+            <div className="text-right">
+              <div className="text-[11px] font-semibold text-amber-300">
+                مدال افتخار جدید · {toastMedal.tierLabel}
+              </div>
+              <div className="text-sm font-bold text-[#F7F4EC] whitespace-nowrap">
+                {toastMedal.title}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* TITLE MENU OVERLAY */}
         {gameState === 'TITLE_MENU' && (
@@ -435,6 +632,28 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Newly Earned Medals in this Run */}
+              {runUnlockedMedals.length > 0 && (
+                <div className="text-right space-y-2 border-b border-[#344537] pb-4">
+                  <div className="text-xs font-semibold text-amber-300">
+                    مدال‌های جدید این دست
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {runUnlockedMedals.map((medal) => (
+                      <div
+                        key={medal.id}
+                        className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#28362B] border border-amber-400/40 text-xs font-semibold text-[#F7F4EC]"
+                      >
+                        <span className="text-amber-300">
+                          {getMedalIcon(medal.id, 'w-3.5 h-3.5')}
+                        </span>
+                        <span>{medal.title}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <button
                   type="button"
@@ -446,8 +665,16 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={handleOpenMedals}
+                  className="py-3 px-4 rounded-xl bg-[#2E3C30] hover:bg-[#3A4C3D] text-amber-300 font-semibold text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer min-h-[44px]"
+                >
+                  <Award className="w-4 h-4" aria-hidden="true" />
+                  <span>مدال‌ها</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setGameState('TITLE_MENU')}
-                  className="py-3 px-5 rounded-xl bg-[#2E3C30] hover:bg-[#3A4C3D] text-[#F7F4EC] font-semibold text-sm transition-colors whitespace-nowrap cursor-pointer min-h-[44px]"
+                  className="py-3 px-4 rounded-xl bg-[#2E3C30] hover:bg-[#3A4C3D] text-[#F7F4EC] font-semibold text-sm transition-colors whitespace-nowrap cursor-pointer min-h-[44px]"
                 >
                   منوی اصلی
                 </button>
@@ -456,6 +683,26 @@ export default function App() {
           </div>
         )}
       </main>
+
+      <MedalsModal
+        open={medalsOpen}
+        progressState={achievementsState}
+        currentRun={
+          gameState !== 'TITLE_MENU'
+            ? {
+                score: hud.score,
+                miceCaught: hud.miceCaught,
+                dogsEscaped: hud.dogsEscaped,
+                maxCombo: hud.maxCombo,
+                wave: hud.wave,
+                difficulty,
+                rewardMiceRun: hud.rewardMiceCaught,
+              }
+            : undefined
+        }
+        onClose={handleCloseMedals}
+        onResetAchievements={handleResetAchievements}
+      />
 
       {/* Quiet Controls Hint Footer */}
       <footer className="w-full max-w-[1040px] flex flex-wrap items-center justify-between gap-2 text-xs text-[#8CA08E] px-1">

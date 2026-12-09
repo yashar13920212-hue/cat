@@ -193,6 +193,7 @@ export interface HudSnapshot {
   dashReadyRatio: number;
   wave: number;
   miceCaught: number;
+  rewardMiceCaught: number;
   dogsEscaped: number;
   maxCombo: number;
   dogWarningActive: boolean;
