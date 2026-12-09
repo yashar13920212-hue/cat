@@ -1,0 +1,6 @@
+{
+  "name": "گربه زبل: شکار موش",
+  "description": "بازی سرگرم‌کننده گربه و موش؛ موش‌ها را شکار کنید و از دست هاپوی هار فرار کنید.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
