@@ -319,6 +319,12 @@ export class GameSimulation {
       gateY,
       stepPhase: 0,
       baseSpeed,
+      detourDir: Math.random() < 0.5 ? 1 : -1,
+      detourTimer: 0,
+      prevCheckX: startX,
+      prevCheckY: startY,
+      stuckCheckTimer: 0,
+      leavingTimer: 0,
     });
 
     soundEngine.playDogWarning();
@@ -733,6 +739,193 @@ export class GameSimulation {
     this.pickups = kept;
   }
 
+  private findBlockingObstacle(
+    x: number,
+    y: number,
+    dirX: number,
+    dirY: number,
+    radius: number,
+    lookDist: number
+  ): Obstacle | null {
+    const steps = [radius * 0.55, lookDist * 0.65, lookDist];
+    for (const dist of steps) {
+      const px = x + dirX * dist;
+      const py = y + dirY * dist;
+      for (const obs of this.obstacles) {
+        if (obs.solid && isInsideRect(px, py, obs, radius + 4)) {
+          return obs;
+        }
+      }
+    }
+    return null;
+  }
+
+  private hasLineOfSight(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    radius: number
+  ): boolean {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.max(2, Math.ceil(dist / 24));
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const px = x1 + dx * t;
+      const py = y1 + dy * t;
+      for (const obs of this.obstacles) {
+        if (obs.solid && isInsideRect(px, py, obs, radius + 2)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private pickDetourDirection(
+    dog: DogEntity,
+    obs: Obstacle,
+    nx: number,
+    ny: number,
+    targetX: number,
+    targetY: number
+  ): number {
+    const margin = WALL_PAD + dog.radius + 10;
+    const clearance = Math.max(obs.w, obs.h) * 0.5 + dog.radius + 26;
+    const obsCx = obs.x + obs.w / 2;
+    const obsCy = obs.y + obs.h / 2;
+
+    const scoreSide = (sign: number): number => {
+      const tx = -ny * sign;
+      const ty = nx * sign;
+      const probeX = obsCx + tx * clearance;
+      const probeY = obsCy + ty * clearance;
+      const outPenalty =
+        probeX < margin ||
+        probeX > ARENA_W - margin ||
+        probeY < margin ||
+        probeY > ARENA_H - margin
+          ? 2000
+          : 0;
+      return (
+        outPenalty +
+        Math.hypot(probeX - dog.x, probeY - dog.y) +
+        Math.hypot(targetX - probeX, targetY - probeY)
+      );
+    };
+
+    return scoreSide(1) <= scoreSide(-1) ? 1 : -1;
+  }
+
+  private steerDogAroundObstacles(
+    dog: DogEntity,
+    targetX: number,
+    targetY: number,
+    dt: number
+  ): { dirX: number; dirY: number } {
+    const dx = targetX - dog.x;
+    const dy = targetY - dog.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const toTargetX = dx / dist;
+    const toTargetY = dy / dist;
+
+    // Stuck detection over 0.25s intervals
+    dog.stuckCheckTimer += dt;
+    if (dog.stuckCheckTimer >= 0.25) {
+      const moved = Math.hypot(dog.x - dog.prevCheckX, dog.y - dog.prevCheckY);
+      dog.prevCheckX = dog.x;
+      dog.prevCheckY = dog.y;
+      dog.stuckCheckTimer = 0;
+
+      if (moved < dog.baseSpeed * 0.06) {
+        dog.detourDir = dog.detourDir === 1 ? -1 : 1;
+        dog.detourTimer = 0.9;
+      }
+    }
+
+    const blockingObs = this.findBlockingObstacle(
+      dog.x,
+      dog.y,
+      toTargetX,
+      toTargetY,
+      dog.radius,
+      dog.radius + 42
+    );
+    const touchingObs = this.obstacles.find(
+      (o) => o.solid && isInsideRect(dog.x, dog.y, o, dog.radius + 5)
+    );
+    const activeObs = blockingObs ?? touchingObs ?? null;
+
+    if (!activeObs) {
+      if (dog.detourTimer > 0) {
+        if (this.hasLineOfSight(dog.x, dog.y, targetX, targetY, dog.radius)) {
+          dog.detourTimer = 0;
+          return { dirX: toTargetX, dirY: toTargetY };
+        }
+        dog.detourTimer = Math.max(0, dog.detourTimer - dt);
+        const sideX = -toTargetY * dog.detourDir;
+        const sideY = toTargetX * dog.detourDir;
+        const bx = toTargetX * 0.65 + sideX * 0.55;
+        const by = toTargetY * 0.65 + sideY * 0.55;
+        const bMag = Math.hypot(bx, by) || 1;
+        return { dirX: bx / bMag, dirY: by / bMag };
+      }
+      return { dirX: toTargetX, dirY: toTargetY };
+    }
+
+    // Outward normal from closest point on obstacle to dog
+    const closestX = clamp(dog.x, activeObs.x, activeObs.x + activeObs.w);
+    const closestY = clamp(dog.y, activeObs.y, activeObs.y + activeObs.h);
+    let nx = dog.x - closestX;
+    let ny = dog.y - closestY;
+    const nDist = Math.hypot(nx, ny);
+    if (nDist > 0.001) {
+      nx /= nDist;
+      ny /= nDist;
+    } else {
+      const obsCx = activeObs.x + activeObs.w / 2;
+      const obsCy = activeObs.y + activeObs.h / 2;
+      const cdx = dog.x - obsCx;
+      const cdy = dog.y - obsCy;
+      const cLen = Math.hypot(cdx, cdy) || 1;
+      nx = cdx / cLen;
+      ny = cdy / cLen;
+    }
+
+    if (dog.detourTimer <= 0) {
+      dog.detourDir = this.pickDetourDirection(dog, activeObs, nx, ny, targetX, targetY);
+      dog.detourTimer = 0.75;
+    } else {
+      dog.detourTimer = Math.max(0, dog.detourTimer - dt);
+    }
+
+    let tx = -ny * dog.detourDir;
+    let ty = nx * dog.detourDir;
+
+    // Flip detour side if current tangent pushes into outer arena fence
+    const nextProbeX = dog.x + tx * (dog.radius + 22);
+    const nextProbeY = dog.y + ty * (dog.radius + 22);
+    const fenceMargin = WALL_PAD + dog.radius + 4;
+    if (
+      nextProbeX < fenceMargin ||
+      nextProbeX > ARENA_W - fenceMargin ||
+      nextProbeY < fenceMargin ||
+      nextProbeY > ARENA_H - fenceMargin
+    ) {
+      dog.detourDir = -dog.detourDir;
+      tx = -ny * dog.detourDir;
+      ty = nx * dog.detourDir;
+    }
+
+    const pushOut = touchingObs ? 0.28 : 0.1;
+    const sx = tx * 0.94 + nx * pushOut;
+    const sy = ty * 0.94 + ny * pushOut;
+    const sMag = Math.hypot(sx, sy) || 1;
+    return { dirX: sx / sMag, dirY: sy / sMag };
+  }
+
   private updateDogs(dt: number): { gameOver: boolean } {
     const activeDogs: DogEntity[] = [];
     let gameOver = false;
@@ -783,22 +976,32 @@ export class GameSimulation {
       }
 
       if (dog.state === 'LEAVING') {
+        dog.leavingTimer += dt;
         const dx = dog.gateX - dog.x;
         const dy = dog.gateY - dog.y;
         const dist = Math.hypot(dx, dy);
         let exitX = dx;
         let exitY = dy;
-        if (dist < 12) {
+        const nearGate = dist < 24 || dog.leavingTimer > 4.5;
+
+        if (nearGate) {
           if (dog.entryEdge === 'top') { exitX = 0; exitY = -1; }
           if (dog.entryEdge === 'bottom') { exitX = 0; exitY = 1; }
           if (dog.entryEdge === 'left') { exitX = -1; exitY = 0; }
           if (dog.entryEdge === 'right') { exitX = 1; exitY = 0; }
         } else {
-          exitX = dx / dist;
-          exitY = dy / dist;
+          const steered = this.steerDogAroundObstacles(dog, dog.gateX, dog.gateY, dt);
+          exitX = steered.dirX;
+          exitY = steered.dirY;
         }
+
         dog.x += exitX * dog.baseSpeed * 1.25 * dt;
         dog.y += exitY * dog.baseSpeed * 1.25 * dt;
+        if (!nearGate) {
+          for (const obs of this.obstacles) {
+            if (obs.solid) resolveCircleObstacle(dog, obs);
+          }
+        }
         dog.angle = lerpAngle(dog.angle, Math.atan2(exitY, exitX), Math.min(1, dt * 10));
         dog.stepPhase += dt * 15;
 
@@ -861,31 +1064,7 @@ export class GameSimulation {
         const distToCat = Math.hypot(dxToCat, dyToCat) || 1;
         const speedMod = (inBush ? 0.76 : 1) * (this.cat.inBush && distToCat > 110 ? 0.82 : 1);
 
-        let dirX = dxToCat / distToCat;
-        let dirY = dyToCat / distToCat;
-
-        const lookAhead = dog.radius + 32;
-        const probeX = dog.x + dirX * lookAhead;
-        const probeY = dog.y + dirY * lookAhead;
-        for (const obs of this.obstacles) {
-          if (!obs.solid) continue;
-          if (isInsideRect(probeX, probeY, obs, dog.radius * 0.6)) {
-            const obsCx = obs.x + obs.w / 2;
-            const obsCy = obs.y + obs.h / 2;
-            const awayObsX = dog.x - obsCx;
-            const awayObsY = dog.y - obsCy;
-            const cross = dirX * awayObsY - dirY * awayObsX;
-            const turnSign = cross >= 0 ? -1 : 1;
-            const perpX = -dirY * turnSign;
-            const perpY = dirX * turnSign;
-            dirX = dirX * 0.35 + perpX * 0.95;
-            dirY = dirY * 0.35 + perpY * 0.95;
-            const dMag = Math.hypot(dirX, dirY) || 1;
-            dirX /= dMag;
-            dirY /= dMag;
-            break;
-          }
-        }
+        const { dirX, dirY } = this.steerDogAroundObstacles(dog, this.cat.x, this.cat.y, dt);
 
         dog.x += dirX * dog.baseSpeed * speedMod * dt;
         dog.y += dirY * dog.baseSpeed * speedMod * dt;
@@ -893,7 +1072,13 @@ export class GameSimulation {
         dog.stepPhase += dt * 15;
 
         dog.lungeCooldown -= dt;
-        if (dog.lungeCooldown <= 0 && distToCat < 220 && distToCat > 65 && !this.cat.inBush) {
+        if (
+          dog.lungeCooldown <= 0 &&
+          distToCat < 220 &&
+          distToCat > 65 &&
+          !this.cat.inBush &&
+          this.hasLineOfSight(dog.x, dog.y, this.cat.x, this.cat.y, dog.radius)
+        ) {
           dog.state = 'LUNGING_PREP';
           dog.lungePrepTimer = 0.42;
           dog.lungeDirX = dxToCat / distToCat;

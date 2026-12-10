@@ -124,6 +124,12 @@ export interface DogEntity {
   gateY: number;
   stepPhase: number;
   baseSpeed: number;
+  detourDir: number;
+  detourTimer: number;
+  prevCheckX: number;
+  prevCheckY: number;
+  stuckCheckTimer: number;
+  leavingTimer: number;
 }
 
 export type ObstacleKind = 'crate' | 'stone' | 'bush';
